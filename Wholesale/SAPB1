@@ -1,0 +1,283 @@
+import pyodbc
+import pandas as pd
+from datetime import date
+from openpyxl.styles import Alignment
+
+# =========================
+# 설정값
+# =========================
+
+SERVER = "172.30.0.103"
+USER = "sa"
+PASSWORD = "5@pph1r3"
+
+# SAP B1 Company DB 목록
+COMPANIES = {
+    "STN": "ST_LIVE",
+    "STS": "STS_LIVE",
+    "STL": "STL_LIVE",
+    "STV": "STV_LIVE",
+    "LFC": "LFC_LIVE",
+    "RMD": "RMD_LIVE",
+    "GDT": "GDT_LIVE",
+}
+
+START_DATE = "2026-01-01"   # PL 시작일
+END_DATE = "2026-06-30"     # BS 기준일 / PL 종료일
+
+OUTPUT_FILE = "SAP_B1_Multi_Company_BS_PL.xlsx"
+
+
+# =========================
+# SQL Query
+# =========================
+
+SQL_QUERY = """
+WITH COA AS (
+    SELECT
+        A.AcctCode,
+        A.AcctName,
+        A.FatherNum,
+        A.Levels,
+        A.GroupMask,
+        A.Postable,
+        L1.AcctName AS Level1,
+        L2.AcctName AS Level2,
+        L3.AcctName AS Level3,
+        L4.AcctName AS Level4
+    FROM OACT A
+    LEFT JOIN OACT L4 ON A.AcctCode = L4.AcctCode
+    LEFT JOIN OACT L3 ON L4.FatherNum = L3.AcctCode
+    LEFT JOIN OACT L2 ON L3.FatherNum = L2.AcctCode
+    LEFT JOIN OACT L1 ON L2.FatherNum = L1.AcctCode
+),
+GL AS (
+    SELECT
+        Account,
+        SUM(CASE 
+            WHEN RefDate <= ? 
+            THEN Debit - Credit 
+            ELSE 0 
+        END) AS BS_Amount,
+
+        SUM(CASE 
+            WHEN RefDate BETWEEN ? AND ? 
+            THEN Debit - Credit 
+            ELSE 0 
+        END) AS PL_Amount
+    FROM JDT1
+    GROUP BY Account
+)
+SELECT
+    CASE 
+        WHEN C.GroupMask IN (1,2,3) THEN 'BS'
+        ELSE 'PL'
+    END AS ReportType,
+
+    C.GroupMask,
+    C.Level1,
+    C.Level2,
+    C.Level3,
+    C.Level4,
+    C.AcctCode,
+    C.AcctName,
+    C.Postable,
+
+    CASE 
+        WHEN C.GroupMask IN (1,2,3) THEN ISNULL(G.BS_Amount, 0)
+        ELSE ISNULL(G.PL_Amount, 0)
+    END AS Amount
+
+FROM COA C
+LEFT JOIN GL G ON C.AcctCode = G.Account
+WHERE C.Postable = 'Y'
+ORDER BY
+    C.GroupMask,
+    C.AcctCode
+"""
+
+
+# =========================
+# DB 연결 함수
+# =========================
+
+def get_connection(database):
+    conn_str = (
+        "DRIVER={SQL Server};"
+        f"SERVER={SERVER};"
+        f"DATABASE={database};"
+        f"UID={USER};"
+        f"PWD={PASSWORD};"
+        "TrustServerCertificate=yes;"
+    )
+    return pyodbc.connect(conn_str)
+
+def merge_same_cells_by_header(ws, header_name):
+    """
+    Header 이름으로 컬럼을 찾아서 같은 값이 연속되는 셀을 Merge
+    예: Level1, Level2, Level3
+    """
+    header_row = 1
+    target_col = None
+
+    for cell in ws[header_row]:
+        if cell.value == header_name:
+            target_col = cell.column
+            break
+
+    if target_col is None:
+        return
+
+    start_row = 2
+
+    while start_row <= ws.max_row:
+        current_value = ws.cell(start_row, target_col).value
+        end_row = start_row
+
+        while (
+            end_row + 1 <= ws.max_row
+            and ws.cell(end_row + 1, target_col).value == current_value
+            and current_value not in [None, ""]
+        ):
+            end_row += 1
+
+        if end_row > start_row:
+            ws.merge_cells(
+                start_row=start_row,
+                start_column=target_col,
+                end_row=end_row,
+                end_column=target_col
+            )
+
+            ws.cell(start_row, target_col).alignment = Alignment(
+                vertical="center",
+                horizontal="left"
+            )
+
+        start_row = end_row + 1
+
+# =========================
+# 회사별 데이터 가져오기
+# =========================
+
+all_bs = []
+all_pl = []
+
+company_data = {}
+
+for company_name, db_name in COMPANIES.items():
+    print(f"Loading {company_name} - {db_name}")
+
+    conn = get_connection(db_name)
+
+    df = pd.read_sql(
+        SQL_QUERY,
+        conn,
+        params=[END_DATE, START_DATE, END_DATE]
+    )
+
+    df.insert(0, "Company", company_name)
+
+    bs = df[df["ReportType"] == "BS"].copy()
+    pl = df[df["ReportType"] == "PL"].copy()
+
+    company_data[company_name] = {
+        "BS": bs,
+        "PL": pl
+    }
+
+    all_bs.append(bs)
+    all_pl.append(pl)
+
+    conn.close()
+
+
+# =========================
+# 통합 데이터
+# =========================
+
+bs_all = pd.concat(all_bs, ignore_index=True)
+pl_all = pd.concat(all_pl, ignore_index=True)
+
+
+# =========================
+# Summary Pivot
+# =========================
+
+bs_summary = bs_all.pivot_table(
+    index=["Level1", "Level2", "Level3", "Level4", "AcctCode", "AcctName"],
+    columns="Company",
+    values="Amount",
+    aggfunc="sum",
+    fill_value=0
+).reset_index()
+
+bs_summary["Total"] = bs_summary[COMPANIES.keys()].sum(axis=1)
+
+pl_summary = pl_all.pivot_table(
+    index=["Level1", "Level2", "Level3", "Level4", "AcctCode", "AcctName"],
+    columns="Company",
+    values="Amount",
+    aggfunc="sum",
+    fill_value=0
+).reset_index()
+
+pl_summary["Total"] = pl_summary[COMPANIES.keys()].sum(axis=1)
+
+
+# =========================
+# Excel 생성
+# =========================
+
+with pd.ExcelWriter(OUTPUT_FILE, engine="openpyxl") as writer:
+
+    bs_summary.to_excel(writer, sheet_name="Summary_BS", index=False)
+    pl_summary.to_excel(writer, sheet_name="Summary_PL", index=False)
+
+    for company_name, data in company_data.items():
+        data["BS"].to_excel(writer, sheet_name=f"{company_name}_BS", index=False)
+        data["PL"].to_excel(writer, sheet_name=f"{company_name}_PL", index=False)
+
+    # Formatting
+    workbook = writer.book
+
+    for sheet_name in workbook.sheetnames:
+        ws = workbook[sheet_name]
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+    # Header bold
+    for cell in ws[1]:
+        cell.font = cell.font.copy(bold=True)
+        cell.alignment = Alignment(horizontal="center")
+
+    # Amount columns number format
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            if isinstance(cell.value, (int, float)):
+                cell.number_format = '#,##0.00;[Red](#,##0.00)'
+
+    # Column width
+    for col in ws.columns:
+        max_length = 0
+        col_letter = col[0].column_letter
+
+        for cell in col:
+            if cell.value is not None:
+                max_length = max(max_length, len(str(cell.value)))
+
+        ws.column_dimensions[col_letter].width = min(max_length + 2, 35)
+
+    # Level 1~3 같은 값 Merge
+    merge_same_cells_by_header(ws, "Level1")
+    merge_same_cells_by_header(ws, "Level2")
+    merge_same_cells_by_header(ws, "Level3")
+
+    # Merge된 셀 정렬
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = Alignment(vertical="center")
+
+
+print(f"Excel created: {OUTPUT_FILE}")
